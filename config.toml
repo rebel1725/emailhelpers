@@ -1,0 +1,22 @@
+# Mailbox configurations.
+# Each mailbox must have a unique name.
+
+[[mailbox]]
+name = "tilde.club"
+default_from = "Rebel Zhang <rebel1725@tilde.club>"
+signing_cert_fingerprint = "AFD090B10E015DE960380FCC96513DF54ADFE2E77C610EA07A4BC53759FB1746"
+smtp_server = "smtp.tilde.club"
+smtp_port = 587
+smtp_security = 1 # 0: None 1: StartTLS 2: SSL
+smtp_username = "rebel1725"
+# proxy = "socks5h://127.0.0.1:9050" # optional, you can use https://ip:port, socks5h://ip:port or socks5h://user:pass@ip:port
+
+[[mailbox]]
+name = "tilde.pink"
+default_from = "Rebel Zhang <rebel1725@tilde.pink>"
+signing_cert_fingerprint = "AFD090B10E015DE960380FCC96513DF54ADFE2E77C610EA07A4BC53759FB1746"
+smtp_server = "tilde.pink"
+smtp_port = 587
+smtp_security = 1
+smtp_username = "rebel1725"
+# proxy = "socks5h://127.0.0.1:9050"

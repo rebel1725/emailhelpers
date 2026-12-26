@@ -1,0 +1,1253 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Compose a signed/encrypted PGP/MIME email using Tkinter and Sequoia sq.
+
+Debian 13 Python packages required:
+    sudo apt install python3 python3-tk
+
+Requires Sequoia's `sq` command-line tool; the script targets the 1.5.1 CLI.
+OpenPGP v6 is supported by modern Sequoia releases. Post-quantum operations
+require a PQC-capable cryptographic backend; Sequoia's published setup uses
+OpenSSL 3.5 or later. Check the complete output of `sq version`.
+No pip packages or virtual environment are used.
+"""
+
+from __future__ import annotations
+
+import email.policy
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tkinter as tk
+import tomllib
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.generator import BytesGenerator
+from email.header import Header
+from email.message import EmailMessage, MIMEPart
+from email.utils import formataddr, formatdate, make_msgid
+from pathlib import Path
+from io import BytesIO
+from tkinter import filedialog, messagebox, ttk
+from typing import Iterable
+
+
+OUTPUT_FILENAME = "email-to-send.eml"
+EMAIL_LOCAL = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*"
+DOMAIN_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+EMAIL_RE = re.compile(rf"^{EMAIL_LOCAL}@(?:{DOMAIN_LABEL}\.)+{DOMAIN_LABEL}$")
+FINGERPRINT_RE = re.compile(r"^(?:[0-9A-F]{40}|[0-9A-F]{64})$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class MailboxConfig:
+    name: str
+    default_from: str
+    signing_cert_fingerprint: str
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def load_mailbox_configs() -> list[MailboxConfig]:
+    """Load and validate all mailbox configurations from config.toml."""
+    config_path = Path(__file__).resolve().with_name("config.toml")
+
+    try:
+        with config_path.open("rb") as config_file:
+            values = tomllib.load(config_file)
+    except FileNotFoundError as exc:
+        raise ConfigError(
+            f"Configuration file not found: {config_path}"
+        ) from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(
+            f"Invalid TOML in {config_path}: {exc}"
+        ) from exc
+    except OSError as exc:
+        raise ConfigError(
+            f"Cannot read configuration file {config_path}: {exc}"
+        ) from exc
+
+    entries = values.get("mailbox")
+
+    if not isinstance(entries, list) or not entries:
+        raise ConfigError(
+            "No mailbox configurations found. "
+            "Define at least one [[mailbox]] section in config.toml."
+        )
+
+    configurations: list[MailboxConfig] = []
+    seen_names: set[str] = set()
+
+    for index, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict):
+            raise ConfigError(
+                f"Mailbox entry {index} must be a TOML table."
+            )
+
+        try:
+            name = entry["name"]
+            default_from = entry["default_from"]
+            fingerprint = entry["signing_cert_fingerprint"]
+        except KeyError as exc:
+            raise ConfigError(
+                f"Mailbox entry {index} is missing the required "
+                f"configuration key: {exc.args[0]}"
+            ) from exc
+
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+        ):
+            raise ConfigError(
+                f"Mailbox entry {index}: name must be a non-empty string."
+            )
+
+        name = name.strip()
+
+        if name.casefold() in seen_names:
+            raise ConfigError(
+                f"Duplicate mailbox name: {name!r}."
+            )
+
+        seen_names.add(name.casefold())
+
+        if not isinstance(default_from, str) or not default_from.strip():
+            raise ConfigError(
+                f"Mailbox {name!r}: default_from must be a non-empty string."
+            )
+
+        default_from = default_from.strip()
+
+        try:
+            parse_from_field(default_from)
+        except InputError as exc:
+            raise ConfigError(
+                f"Mailbox {name!r}: invalid default_from: {exc}"
+            ) from exc
+
+        if not isinstance(fingerprint, str):
+            raise ConfigError(
+                f"Mailbox {name!r}: signing_cert_fingerprint "
+                "must be a string."
+            )
+
+        fingerprint = fingerprint.strip().upper()
+
+        if not FINGERPRINT_RE.fullmatch(fingerprint):
+            raise ConfigError(
+                f"Mailbox {name!r}: signing_cert_fingerprint "
+                "must be a valid 40- or 64-character hexadecimal fingerprint."
+            )
+
+        configurations.append(
+            MailboxConfig(
+                name=name,
+                default_from=default_from,
+                signing_cert_fingerprint=fingerprint,
+            )
+        )
+
+    return configurations
+
+
+def choose_mailbox_config(
+    configurations: list[MailboxConfig],
+) -> MailboxConfig:
+    """Automatically select one mailbox or prompt for a CLI choice."""
+    if not configurations:
+        raise ConfigError("No mailbox configurations are available.")
+
+    if len(configurations) == 1:
+        selected = configurations[0]
+    else:
+        print("\nAvailable mailboxes:")
+
+        for index, mailbox in enumerate(configurations, start=1):
+            print(
+                f"  {index}. {mailbox.name} "
+                f"({mailbox.default_from})"
+            )
+
+        while True:
+            try:
+                answer = input("\nChoose a mailbox by number: ").strip()
+            except EOFError as exc:
+                raise ConfigError(
+                    "Cannot select a mailbox: standard input is unavailable."
+                ) from exc
+
+            try:
+                choice = (
+                    int(answer)
+                    if answer.isascii() and answer.isdigit()
+                    else 0
+                )
+            except ValueError:
+                choice = 0
+
+            if 1 <= choice <= len(configurations):
+                selected = configurations[choice - 1]
+                break
+
+            print(
+                f"Invalid selection. Enter a number between "
+                f"1 and {len(configurations)}."
+            )
+
+    print(f"\nUsing mailbox: {selected.name}")
+    return selected
+
+
+@dataclass(frozen=True)
+class Mailbox:
+    display_name: str
+    address: str
+
+    def header_value(self) -> str:
+        if self.display_name:
+            return formataddr((self.display_name, self.address), charset="utf-8")
+        return self.address
+
+
+@dataclass(frozen=True)
+class Component:
+    fingerprint: str
+    flags: frozenset[str]
+    valid: bool = True
+
+
+@dataclass(frozen=True)
+class CertificateInfo:
+    primary_fingerprint: str
+    encryption_components: tuple[Component, ...]
+    email_addresses: frozenset[str]
+
+
+@dataclass(frozen=True)
+class RecipientChoice:
+    primary_fingerprint: str
+    component_fingerprint: str
+
+
+@dataclass
+class Composition:
+    sender: Mailbox
+    to: list[Mailbox]
+    cc: list[Mailbox]
+    bcc: list[Mailbox]
+    subject: str
+    body: str
+    request_read_receipt: bool
+    attachments: list[Path]
+
+
+@dataclass(frozen=True)
+class MessageMetadata:
+    date_header: str
+    message_id: str
+
+
+class InputError(ValueError):
+    pass
+
+
+class SqError(RuntimeError):
+    pass
+
+
+def validate_mailbox_entry(value: str) -> Mailbox:
+    """Parse one strict mailbox entry; surrounding whitespace is ignored."""
+    value = value.strip()
+    if not value or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise InputError("An email address is empty or contains a control character.")
+
+    if "<" in value or ">" in value:
+        match = re.fullmatch(r"([^<>]+?)\s*<([^<>]+)>", value)
+        if not match:
+            raise InputError(f"Invalid mailbox syntax: {value!r}")
+        display_name = match.group(1).strip()
+        address = match.group(2).strip()
+        if not display_name or any(ch in display_name for ch in ",\r\n"):
+            raise InputError(f"Invalid display name in mailbox: {value!r}")
+        # The display name is deliberately plain text, not a quoted phrase.
+        if any(ch in display_name for ch in '"\\;:'):
+            raise InputError(f"Invalid symbol in display name: {value!r}")
+    else:
+        display_name = ""
+        address = value
+
+    if not EMAIL_RE.fullmatch(address):
+        raise InputError(f"Invalid email address: {address!r}")
+    return Mailbox(display_name, address)
+
+
+def parse_mailbox_field(value: str, field_name: str, *, required: bool) -> list[Mailbox]:
+    """Parse comma-separated mailbox entries, rejecting empty comma slots."""
+    value = value.strip()
+    if not value:
+        if required:
+            raise InputError(f"The {field_name} field must contain at least one address.")
+        return []
+
+    pieces = value.split(",")
+    if any(not piece.strip() for piece in pieces):
+        raise InputError(f"The {field_name} field contains an empty entry.")
+
+    try:
+        parsed = [validate_mailbox_entry(piece) for piece in pieces]
+    except InputError as exc:
+        raise InputError(f"{field_name}: {exc}") from exc
+
+    return parsed
+
+
+def parse_from_field(value: str) -> Mailbox:
+    value = value.strip()
+    if "," in value:
+        raise InputError("From: exactly one mailbox is permitted; commas are not allowed.")
+    parsed = parse_mailbox_field(value, "From", required=True)
+    if len(parsed) != 1:
+        raise InputError("From: exactly one mailbox is required.")
+    return parsed[0]
+
+
+def run_sq_capture(*arguments: str, input_data: bytes | None = None) -> bytes:
+    """Run sq with captured output for non-interactive metadata operations."""
+    executable = shutil.which("sq")
+    if not executable:
+        raise SqError("Cannot find Sequoia's 'sq' executable. Install Sequoia and ensure 'sq' is on PATH.")
+    # With no --cli-version option, sq selects its newest supported CLI
+    # interface, which is appropriate for the installed 1.5.1 release.
+    command = [executable, *arguments]
+    try:
+        result = subprocess.run(
+            command,
+            input=input_data,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except OSError as exc:
+        raise SqError(f"Could not execute sq: {exc}") from exc
+    if result.returncode != 0:
+        error = result.stderr.decode("utf-8", "replace").strip()
+        raise SqError(error or f"sq exited with status {result.returncode}.")
+    return result.stdout
+
+
+def run_sq_interactive(*arguments: str) -> None:
+    """Run sq with the terminal attached so passphrase prompts remain visible."""
+    executable = shutil.which("sq")
+    if not executable:
+        raise SqError("Cannot find Sequoia's 'sq' executable. Install Sequoia and ensure 'sq' is on PATH.")
+    # With no --cli-version option, sq selects its newest supported CLI
+    # interface, which is appropriate for the installed 1.5.1 release.
+    command = [executable, *arguments]
+    try:
+        result = subprocess.run(command, check=False)
+    except OSError as exc:
+        raise SqError(f"Could not execute sq: {exc}") from exc
+    if result.returncode != 0:
+        raise SqError(f"sq exited with status {result.returncode}.")
+
+
+def parse_inspection(output: str) -> CertificateInfo:
+    """Extract usable encryption components and email addresses from `sq inspect`."""
+    primary: str | None = None
+    blocks: list[tuple[str, list[str]]] = []
+    current_fingerprint: str | None = None
+    current_lines: list[str] = []
+
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Fingerprint:"):
+            candidate = stripped.split(":", 1)[1].strip().upper()
+            if FINGERPRINT_RE.fullmatch(candidate):
+                if current_fingerprint is not None:
+                    blocks.append((current_fingerprint, current_lines))
+                primary = candidate
+                current_fingerprint = candidate
+                current_lines = [line]
+        elif stripped.startswith("Subkey:"):
+            candidate = stripped.split(":", 1)[1].strip().upper()
+            if FINGERPRINT_RE.fullmatch(candidate):
+                if current_fingerprint is not None:
+                    blocks.append((current_fingerprint, current_lines))
+                current_fingerprint = candidate
+                current_lines = [line]
+        elif current_fingerprint is not None:
+            current_lines.append(line)
+
+    if current_fingerprint is not None:
+        blocks.append((current_fingerprint, current_lines))
+    if not primary:
+        raise SqError("Could not determine the primary fingerprint from 'sq inspect'.")
+
+    parsed: list[Component] = []
+    email_addresses: set[str] = set()
+    primary_valid = True
+    now = datetime.now(timezone.utc)
+
+    for fingerprint, lines in blocks:
+        block_text = "\n".join(lines)
+        lower = block_text.lower()
+        flags: set[str] = set()
+        for line in lines:
+            stripped = line.strip()
+            if stripped.lower().startswith("key flags:"):
+                raw_flags = stripped.split(":", 1)[1]
+                for flag in raw_flags.split(","):
+                    flag = flag.strip().lower().replace(" ", "-")
+                    if flag:
+                        flags.add(flag)
+            elif stripped.lower().startswith("userid:"):
+                user_id = stripped.split(":", 1)[1]
+                candidates = re.findall(r"<([^<>]+)>", user_id)
+                if not candidates and EMAIL_RE.fullmatch(user_id.strip()):
+                    candidates = [user_id.strip()]
+                for candidate in candidates:
+                    candidate = candidate.strip()
+                    if EMAIL_RE.fullmatch(candidate):
+                        email_addresses.add(candidate.casefold())
+
+        valid = not any(marker in lower for marker in ("revoked:", "invalid:", "status: revoked", "status: invalid"))
+        # sq 1.5.1 prints expiration time in a human-readable UTC form.
+        for line in lines:
+            if "expiration time:" in line.lower():
+                value = line.split(":", 1)[1].strip()
+                value = re.sub(r"\s+\(.*$", "", value)
+                if value.lower() not in {"never", "none", "not set"}:
+                    try:
+                        expiry = datetime.fromisoformat(value.replace(" UTC", "+00:00").replace("Z", "+00:00"))
+                        if expiry.tzinfo is None:
+                            expiry = expiry.replace(tzinfo=timezone.utc)
+                        if expiry <= now:
+                            valid = False
+                    except ValueError:
+                        # Unknown display formats are left for sq to validate at use time.
+                        pass
+        component = Component(fingerprint, frozenset(flags), valid)
+        parsed.append(component)
+        if fingerprint == primary:
+            primary_valid = valid
+
+    # If the primary certificate is revoked/expired, none of its subkeys is usable.
+    usable = [component for component in parsed if component.valid and primary_valid]
+    # The workflow explicitly selects subkeys; primary certification keys are
+    # not included even if an unusual certificate marks one for encryption.
+    encryption = tuple(
+        component
+        for component in usable
+        if component.fingerprint != primary
+        and any("encrypt" in flag for flag in component.flags)
+    )
+    return CertificateInfo(primary, encryption, frozenset(email_addresses))
+
+
+def parse_gossip_listing(output: str) -> dict[str, set[str]]:
+    """Map email addresses to certificate fingerprints in `sq cert list --gossip` output.
+
+    Sequoia 1.5.1 prints one primary fingerprint line followed by that
+    certificate's metadata and User IDs.  The listing is intentionally used
+    here rather than `sq cert export --all`: export reads the local certificate
+    store without applying the gossip lookup semantics requested by the user.
+    """
+    by_email: dict[str, set[str]] = {}
+    current_fingerprint: str | None = None
+
+    # Match a primary-certificate heading, not arbitrary key IDs or dates.
+    fingerprint_line = re.compile(r"^\s*-\s+([0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})\s*$")
+    email_in_angle_brackets = re.compile(r"<([^<>]+)>")
+    email_in_text = re.compile(
+        rf"(?<![A-Za-z0-9.!#$%&'*+/=?^_`{{|}}~-])"
+        rf"({EMAIL_LOCAL}@(?:{DOMAIN_LABEL}\.)+{DOMAIN_LABEL})"
+        rf"(?![A-Za-z0-9.!#$%&'*+/=?^_`{{|}}~-])",
+        re.IGNORECASE,
+    )
+
+    for line in output.splitlines():
+        heading = fingerprint_line.match(line)
+        if heading:
+            current_fingerprint = heading.group(1).upper()
+            continue
+        if current_fingerprint is None:
+            continue
+
+        candidates = email_in_angle_brackets.findall(line)
+        if not candidates:
+            candidates = email_in_text.findall(line)
+        for candidate in candidates:
+            address = candidate.strip()
+            if EMAIL_RE.fullmatch(address):
+                by_email.setdefault(address.casefold(), set()).add(current_fingerprint)
+
+    return by_email
+
+
+def load_public_certificates(
+    directory: Path, recipient_addresses: Iterable[str]
+) -> list[tuple[str, CertificateInfo]]:
+    """Discover recipient certificates using the same gossip view as `sq cert list --gossip`.
+
+    `sq cert export --all` is not a substitute for `sq cert list --gossip`:
+    export reads certificates from the local certificate store, whereas
+    `--gossip` changes how Sequoia discovers and evaluates User ID bindings.
+    We therefore obtain candidate primary fingerprints from the gossip list,
+    then export and inspect only certificates matching the supplied addresses.
+    """
+    listing = run_sq_capture("cert", "list", "--gossip").decode("utf-8", "replace")
+    address_to_fingerprints = parse_gossip_listing(listing)
+
+    requested_addresses = {address.casefold() for address in recipient_addresses}
+    candidate_fingerprints: set[str] = set()
+    for address in requested_addresses:
+        candidate_fingerprints.update(address_to_fingerprints.get(address, set()))
+
+    certificates: list[tuple[str, CertificateInfo]] = []
+    for index, fingerprint in enumerate(sorted(candidate_fingerprints), start=1):
+        cert_path = directory / f"gossip-certificate-{index}.asc"
+        run_sq_capture(
+            "cert", "export", f"--cert={fingerprint}", f"--output={cert_path}"
+        )
+        inspected = run_sq_capture("inspect", str(cert_path)).decode("utf-8", "replace")
+        info = parse_inspection(inspected)
+        if info.primary_fingerprint.upper() != fingerprint:
+            raise SqError(
+                "The certificate exported for a gossip result did not match its primary fingerprint."
+            )
+        certificates.append((fingerprint, info))
+
+    print(
+        f"Gossip lookup found {len(candidate_fingerprints)} candidate certificate(s) "
+        f"for {len(requested_addresses)} recipient address(es)."
+    )
+    return certificates
+
+
+def inspect_public_certificate(primary_fingerprint: str, directory: Path) -> tuple[CertificateInfo, Path]:
+    # The same certificate may be inspected more than once in a single run
+    # (for example, during sender encryption-subkey selection). Give every export
+    # a distinct filename:
+    # Sequoia's `sq cert export --output` intentionally refuses to overwrite.
+    cert_path = directory / f"{primary_fingerprint}.{uuid.uuid4().hex}.pub.asc"
+    run_sq_capture(
+        "cert", "export", f"--cert={primary_fingerprint}", f"--output={cert_path}"
+    )
+    inspected = run_sq_capture("inspect", str(cert_path)).decode("utf-8", "replace")
+    info = parse_inspection(inspected)
+    if info.primary_fingerprint.upper() != primary_fingerprint.upper():
+        raise SqError("The exported certificate fingerprint did not match the requested key.")
+    return info, cert_path
+
+
+def choose_component(components: tuple[Component, ...], purpose: str) -> Component | None:
+    if not components:
+        print(f"Warning: this certificate has no currently usable {purpose}-capable key.")
+        return None
+    if len(components) == 1:
+        chosen = components[0]
+        print(f"Using its sole {purpose}-capable key: {chosen.fingerprint}")
+        return chosen
+
+    print(f"\nChoose a {purpose}-capable key:")
+    for index, component in enumerate(components, start=1):
+        print(f"  {index}. {component.fingerprint}")
+    selected = prompt_indices("Enter the number of the key: ", len(components), allow_multiple=False)
+    if not selected:
+        print("Warning: no valid choice was entered.")
+        return None
+    return components[selected[0] - 1]
+
+
+def prompt_indices(prompt: str, maximum: int, *, allow_multiple: bool) -> list[int]:
+    """Accept comma-separated 1-based integers; silently ignore invalid tokens."""
+    raw = input(prompt)
+    selected: list[int] = []
+    for token in raw.split(","):
+        compact = "".join(token.split())
+        if not compact or not compact.isascii() or not compact.isdigit():
+            continue
+        number = int(compact)
+        if 1 <= number <= maximum and number not in selected:
+            selected.append(number)
+            if not allow_multiple:
+                break
+    return selected
+
+
+def add_recipient_choice(
+    choices: list[RecipientChoice], primary_fingerprint: str, component_fingerprint: str
+) -> None:
+    choice = RecipientChoice(primary_fingerprint.upper(), component_fingerprint.upper())
+    if choice not in choices:
+        choices.append(choice)
+        print(f"Added {choice.primary_fingerprint} / {choice.component_fingerprint}.")
+    else:
+        print("That key is already in the encryption list.")
+
+
+def select_recipient_subkey(
+    primary_fingerprint: str, info: CertificateInfo, choices: list[RecipientChoice]
+) -> None:
+    selected = choose_component(info.encryption_components, "encryption")
+    if selected:
+        add_recipient_choice(choices, primary_fingerprint, selected.fingerprint)
+
+
+def process_initial_recipients(
+    addresses: Iterable[str],
+    choices: list[RecipientChoice],
+    temporary_directory: Path,
+    certificates: list[tuple[str, CertificateInfo]],
+) -> None:
+    del temporary_directory  # The public certificates have already been loaded.
+    seen_addresses: set[str] = set()
+    for address in addresses:
+        normalised = address.casefold()
+        if normalised in seen_addresses:
+            continue
+        seen_addresses.add(normalised)
+        print(f"\nLooking for encryption keys for {address}…")
+
+        matching = [
+            (fingerprint, info)
+            for fingerprint, info in certificates
+            if normalised in info.email_addresses and info.encryption_components
+        ]
+        if not matching:
+            print(f"Warning: no encryption-capable OpenPGP certificate found for {address}.")
+            continue
+
+        if len(matching) == 1:
+            fingerprint, info = matching[0]
+            print(f"Found one encryption-capable OpenPGP certificate for {address}:")
+            print(f"  Primary fingerprint: {fingerprint}")
+            answer = input("Encrypt to this key? [y/N] ").strip().casefold()
+            if answer == "y":
+                select_recipient_subkey(fingerprint, info, choices)
+        else:
+            print(f"Found multiple encryption-capable OpenPGP certificates for {address}:")
+            for index, (fingerprint, _info) in enumerate(matching, start=1):
+                print(f"  {index}. {fingerprint}")
+            selected_indices = prompt_indices(
+                "Choose key(s) by number, separated by commas: ",
+                len(matching),
+                allow_multiple=True,
+            )
+            for selected_index in selected_indices:
+                fingerprint, info = matching[selected_index - 1]
+                select_recipient_subkey(fingerprint, info, choices)
+
+
+def print_encryption_list(choices: list[RecipientChoice]) -> None:
+    print("\nEncryption list:")
+    if not choices:
+        print("  (empty)")
+        return
+    for index, choice in enumerate(choices, start=1):
+        print(f"  {index}. Primary: {choice.primary_fingerprint}")
+        print(f"     Encryption key: {choice.component_fingerprint}")
+
+
+def manage_encryption_list(choices: list[RecipientChoice], temporary_directory: Path) -> None:
+    while True:
+        print_encryption_list(choices)
+        print("\n1. Add an encryption key by primary fingerprint")
+        print("2. Remove key(s) from the encryption list")
+        print("3. Continue")
+        option = input("Choose 1, 2 or 3: ")
+        if option not in {"1", "2", "3"}:
+            print("Warning: enter exactly 1, 2 or 3.")
+            continue
+        if option == "3":
+            return
+        if option == "1":
+            raw_fingerprint = input("Enter the primary fingerprint: ")
+            fingerprint = "".join(raw_fingerprint.split()).upper()
+            if not FINGERPRINT_RE.fullmatch(fingerprint):
+                print("Warning: that is not a valid 40- or 64-character fingerprint.")
+                continue
+            try:
+                info, _ = inspect_public_certificate(fingerprint, temporary_directory)
+            except SqError as exc:
+                print(f"Warning: could not use that certificate: {exc}")
+                continue
+            if not info.encryption_components:
+                print("Warning: that key pair does not have a usable encryption-capable key.")
+                continue
+            select_recipient_subkey(fingerprint, info, choices)
+            continue
+
+        selected = prompt_indices(
+            "Enter encryption-list index/indices to remove: ",
+            len(choices),
+            allow_multiple=True,
+        )
+        # Remove by original 1-based positions, in descending order.
+        for index in sorted(selected, reverse=True):
+            removed = choices.pop(index - 1)
+            print(f"Removed {removed.primary_fingerprint} / {removed.component_fingerprint}.")
+
+
+def prepare_selected_recipient_certificates(
+    choices: list[RecipientChoice], directory: Path
+) -> list[Path]:
+    """Export public certs, pruning each to the explicitly selected subkey."""
+    output_paths: list[Path] = []
+    for index, choice in enumerate(choices, start=1):
+        full_cert = directory / f"recipient-{index}-full.asc"
+        filtered_cert = directory / f"recipient-{index}-selected.asc"
+        run_sq_capture(
+            "cert", "export", f"--cert={choice.primary_fingerprint}", f"--output={full_cert}"
+        )
+        run_sq_capture(
+            "keyring", "filter", "--experimental", f"--key={choice.component_fingerprint}",
+            "--prune-certs", f"--output={filtered_cert}", str(full_cert)
+        )
+        output_paths.append(filtered_cert)
+    return output_paths
+
+
+def serialise_mime_part(part: MIMEPart) -> bytes:
+    buffer = BytesIO()
+    BytesGenerator(buffer, policy=email.policy.SMTP, mangle_from_=False).flatten(
+        part, unixfrom=False
+    )
+    return buffer.getvalue()
+
+
+def make_inner_mime(
+    composition: Composition,
+    public_key_path: Path,
+    encrypting: bool,
+    metadata: MessageMetadata,
+) -> bytes:
+    """Build the MIME payload which is detached-signed before encryption."""
+    root = MIMEPart(policy=email.policy.SMTP)
+    root.make_mixed()
+    root.set_param("hp", "cipher" if encrypting else "clear")
+
+    # RFC 9788: the original non-structural message headers belong on the
+    # root MIME entity that is signed.  In encrypted messages HP-Outer records
+    # the values deliberately left visible outside (the baseline policy masks
+    # Subject).  In signed-only messages the same headers are visible outside
+    # and are protected by the detached signature.
+    protected_headers = [
+        ("From", composition.sender.header_value()),
+        ("To", ", ".join(item.header_value() for item in composition.to)),
+        ("Cc", ", ".join(item.header_value() for item in composition.cc)),
+        ("Subject", Header(composition.subject, "utf-8").encode()),
+        ("Date", metadata.date_header),
+        ("Message-ID", metadata.message_id),
+    ]
+    if composition.request_read_receipt:
+        # RFC 8098: request an MDN to be sent back to the sender.
+        protected_headers.append(
+            ("Disposition-Notification-To", composition.sender.header_value())
+        )
+    for header_name, header_value in protected_headers:
+        if header_name == "Subject" or header_value:
+            root[header_name] = header_value
+
+    if encrypting:
+        visible_headers = [
+            ("From", composition.sender.header_value()),
+            ("To", ", ".join(item.header_value() for item in composition.to)),
+            ("Cc", ", ".join(item.header_value() for item in composition.cc)),
+            ("Subject", "[...]"),
+            ("Date", metadata.date_header),
+            ("Message-ID", metadata.message_id),
+        ]
+        if composition.request_read_receipt:
+            # RFC 9788 requires HP-Outer copies of non-structural headers
+            # deliberately exposed in the outer section of encrypted mail.
+            visible_headers.append(
+                ("Disposition-Notification-To", composition.sender.header_value())
+            )
+        for header_name, header_value in visible_headers:
+            if header_name == "Subject" or header_value:
+                root["HP-Outer"] = f"{header_name}: {header_value}"
+
+    text_part = MIMEPart(policy=email.policy.SMTP)
+    text_body = composition.body
+    if encrypting:
+        # RFC 9788 section 5.2.2: provide a Legacy Display Element for
+        # decrypting clients that do not implement protected-header rendering.
+        # The outer Subject is "[...]"; this lets legacy clients see the real
+        # subject in the message body.  This first child of multipart/mixed is
+        # the Main Body Part, so it is the correct place for this marker.
+        text_body = f"Subject: {composition.subject}\n\n{text_body}"
+    text_part.set_content(text_body, charset="utf-8", cte="quoted-printable")
+    if encrypting:
+        text_part.set_param("hp-legacy-display", "1")
+    root.attach(text_part)
+
+    for path in [*composition.attachments, public_key_path]:
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise SqError(f"Cannot read attachment {path}: {exc}") from exc
+        guessed_type, _encoding = mimetypes.guess_type(path.name)
+        if guessed_type and "/" in guessed_type:
+            maintype, subtype = guessed_type.split("/", 1)
+        else:
+            maintype, subtype = "application", "octet-stream"
+        attachment = MIMEPart(policy=email.policy.SMTP)
+        attachment.set_content(
+            data,
+            maintype=maintype,
+            subtype=subtype,
+            cte="base64",
+            disposition="attachment",
+            filename=path.name,
+        )
+        root.attach(attachment)
+
+    return serialise_mime_part(root)
+
+
+def normalise_crlf(data: bytes) -> bytes:
+    data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return data.replace(b"\n", b"\r\n").rstrip(b"\r\n") + b"\r\n"
+
+
+def build_multipart_signed(
+    inner_entity: bytes, signature: bytes, micalg: str
+) -> tuple[str, bytes]:
+    boundary = "=_pgp_signed_" + uuid.uuid4().hex
+    signature = normalise_crlf(signature)
+    if not inner_entity.endswith(b"\r\n"):
+        inner_entity += b"\r\n"
+    # An extra CRLF before the delimiter ensures the signed entity's final CRLF
+    # is part of the signature, as required by the PGP/MIME canonicalisation.
+    body = (
+        f"--{boundary}\r\n".encode("ascii")
+        + inner_entity
+        + b"\r\n"
+        + f"--{boundary}\r\n".encode("ascii")
+        + b"Content-Type: application/pgp-signature; name=\"signature.asc\"\r\n"
+        + b"Content-Description: OpenPGP digital signature\r\n"
+        + b"Content-Disposition: attachment; filename=\"signature.asc\"\r\n"
+        + b"Content-Transfer-Encoding: 7bit\r\n\r\n"
+        + signature
+        + f"--{boundary}--\r\n".encode("ascii")
+    )
+    return boundary, body
+
+
+def build_multipart_encrypted(encrypted_data: bytes) -> tuple[str, bytes]:
+    boundary = "=_pgp_encrypted_" + uuid.uuid4().hex
+    encrypted_data = normalise_crlf(encrypted_data)
+    body = (
+        f"--{boundary}\r\n".encode("ascii")
+        + b"Content-Type: application/pgp-encrypted\r\n"
+        + b"Content-Description: PGP/MIME version identification\r\n\r\n"
+        + b"Version: 1\r\n"
+        + f"--{boundary}\r\n".encode("ascii")
+        + b"Content-Type: application/octet-stream; name=\"encrypted.asc\"\r\n"
+        + b"Content-Description: OpenPGP encrypted message\r\n"
+        + b"Content-Disposition: inline; filename=\"encrypted.asc\"\r\n"
+        + b"Content-Transfer-Encoding: 7bit\r\n\r\n"
+        + encrypted_data
+        + f"--{boundary}--\r\n".encode("ascii")
+    )
+    return boundary, body
+
+
+def compose_mime_entity(content_type: str, mime_body: bytes) -> bytes:
+    """Serialise a MIME body entity without adding RFC 5322 message headers."""
+    buffer = BytesIO()
+    buffer.write(email.policy.SMTP.fold_binary("Content-Type", content_type))
+    buffer.write(b"\r\n")
+    return buffer.getvalue() + mime_body
+
+
+def compose_outer_message(
+    composition: Composition,
+    content_type: str,
+    mime_body: bytes,
+    metadata: MessageMetadata,
+    *,
+    encrypted: bool,
+    include_bcc: bool = True,
+) -> bytes:
+    outer = EmailMessage(policy=email.policy.SMTP)
+    outer["From"] = composition.sender.header_value()
+    if composition.to:
+        outer["To"] = ", ".join(item.header_value() for item in composition.to)
+    if composition.cc:
+        outer["Cc"] = ", ".join(item.header_value() for item in composition.cc)
+    if include_bcc and composition.bcc:
+        # Keep Bcc only in the outer submission message so `sendmail -t` can
+        # route it.  Never put it in the encrypted payload seen by recipients.
+        outer["Bcc"] = ", ".join(item.header_value() for item in composition.bcc)
+    outer["Subject"] = "[...]" if encrypted else composition.subject
+    outer["Date"] = metadata.date_header
+    outer["Message-ID"] = metadata.message_id
+    if composition.request_read_receipt:
+        # The outer header is what recipient mail clients inspect for MDN requests.
+        outer["Disposition-Notification-To"] = composition.sender.header_value()
+    outer["MIME-Version"] = "1.0"
+    outer["Content-Type"] = content_type
+
+    # Do not let BytesGenerator auto-create an empty multipart body: this
+    # function supplies the MIME body bytes itself.  Fold the headers through
+    # the standard library policy and then append the already-built body.
+    buffer = BytesIO()
+    for header_name, header_value in outer.raw_items():
+        buffer.write(email.policy.SMTP.fold_binary(header_name, header_value))
+    buffer.write(b"\r\n")
+    return buffer.getvalue() + mime_body
+
+
+def signature_micalg(signature_path: Path) -> str:
+    """Derive the RFC 3156 micalg parameter from the signature packet.
+
+    In Sequoia 1.5.1, `sq inspect` recognises a detached signature but does not
+    reliably print its digest algorithm.  `sq packet dump` exposes the
+    Signature Packet's `Hash algo` field, which is the information PGP/MIME
+    needs for its micalg parameter.
+    """
+    output = run_sq_capture("packet", "dump", str(signature_path)).decode(
+        "utf-8", "replace"
+    )
+    algorithms = re.findall(
+        r"^\s*Hash algo:\s*([A-Za-z0-9][A-Za-z0-9_-]*)\s*$",
+        output,
+        re.IGNORECASE | re.MULTILINE,
+    )
+    # This workflow generates one detached signature.  Refuse an ambiguous
+    # multi-signature file rather than constructing an incorrect MIME header.
+    if len(algorithms) != 1:
+        raise SqError(
+            "Could not determine exactly one hash algorithm from the detached "
+            "signature. The output of 'sq packet dump' did not contain exactly "
+            "one 'Hash algo' field."
+        )
+    algorithm = algorithms[0].lower().replace("_", "-")
+    if not re.fullmatch(r"[a-z0-9-]+", algorithm):
+        raise SqError(f"Unexpected signature hash algorithm: {algorithm!r}")
+    return f"pgp-{algorithm}"
+
+
+def export_sender_public_certificate(
+    directory: Path, signing_cert_fingerprint: str
+) -> Path:
+    """Export the sender's public certificate for the requested .asc attachment.
+
+    The primary certificate is named when invoking `sq sign`, but this script
+    does not select, export, or pass an individual signing subkey. Sequoia
+    chooses an appropriate secret signing-capable key from that certificate.
+    """
+    public_path = directory / "sender-public-key.asc"
+    run_sq_capture(
+        "cert", "export", f"--cert={signing_cert_fingerprint}",
+        f"--output={public_path}",
+    )
+    return public_path
+
+
+def choose_own_encryption_key(
+    directory: Path, signing_cert_fingerprint: str
+) -> Component | None:
+    info, _cert_path = inspect_public_certificate(
+        signing_cert_fingerprint, directory
+    )
+    return choose_component(info.encryption_components, "encryption")
+
+
+def create_eml(
+    composition: Composition,
+    choices: list[RecipientChoice],
+    config: MailboxConfig,
+) -> Path:
+    executable = shutil.which("sq")
+    if not executable:
+        raise SqError("Cannot find Sequoia's 'sq' executable. Install Sequoia and ensure 'sq' is on PATH.")
+
+    with tempfile.TemporaryDirectory(prefix="pgp-mail-") as temporary_name:
+        directory = Path(temporary_name)
+        public_key_path = export_sender_public_certificate(
+            directory, config.signing_cert_fingerprint
+        )
+
+        encrypting = bool(choices)
+        metadata = MessageMetadata(
+            date_header=formatdate(localtime=True),
+            message_id=make_msgid(),
+        )
+        if encrypting:
+            own_encryption_component = choose_own_encryption_key(
+                directory, config.signing_cert_fingerprint
+            )
+            if own_encryption_component is None:
+                raise SqError(
+                    "Encryption was requested, but the configured sender key has no usable "
+                    "encryption-capable key."
+                )
+            add_recipient_choice(
+                choices,
+                config.signing_cert_fingerprint,
+                own_encryption_component.fingerprint,
+            )
+
+        inner_entity = make_inner_mime(composition, public_key_path, encrypting, metadata)
+        inner_path = directory / "inner-entity.mime"
+        inner_path.write_bytes(inner_entity)
+
+        signature_path = directory / "signature.asc"
+        # Select the signing certificate, not an individual signing subkey.
+        # Sequoia resolves this primary certificate and chooses an appropriate
+        # secret signing key/subkey according to its own normal behaviour.
+        # Omitting all signer options is not equivalent to automatic selection:
+        # sq 1.5.1 has an empty signer set unless one is configured or supplied.
+        run_sq_interactive(
+            "sign",
+            f"--signer={config.signing_cert_fingerprint}",
+            f"--signature-file={signature_path}",
+            str(inner_path),
+        )
+        signature_bytes = signature_path.read_bytes()
+        micalg = signature_micalg(signature_path)
+        signed_boundary, signed_body = build_multipart_signed(
+            inner_entity, signature_bytes, micalg
+        )
+        signed_type = (
+            'multipart/signed; protocol="application/pgp-signature"; '
+            f'micalg={micalg}; boundary="{signed_boundary}"'
+        )
+
+        if encrypting:
+            recipient_paths = prepare_selected_recipient_certificates(choices, directory)
+            # PGP/MIME encrypts the signed MIME body entity, not a nested
+            # RFC 5322 message.  The visible outer message headers are added
+            # only after the encryption layer has been constructed.
+            signed_entity = compose_mime_entity(signed_type, signed_body)
+            signed_path = directory / "signed-mime-entity"
+            signed_path.write_bytes(signed_entity)
+            encrypted_path = directory / "encrypted-message.asc"
+            arguments = ["encrypt", "--without-signature", f"--output={encrypted_path}"]
+            arguments.extend(f"--for-file={path}" for path in recipient_paths)
+            arguments.append(str(signed_path))
+            run_sq_interactive(*arguments)
+            encrypted_boundary, encrypted_body = build_multipart_encrypted(
+                encrypted_path.read_bytes()
+            )
+            encrypted_type = (
+                'multipart/encrypted; protocol="application/pgp-encrypted"; '
+                f'boundary="{encrypted_boundary}"'
+            )
+            final_data = compose_outer_message(
+                composition, encrypted_type, encrypted_body, metadata, encrypted=True
+            )
+        else:
+            final_data = compose_outer_message(
+                composition, signed_type, signed_body, metadata, encrypted=False
+            )
+
+    output_path = Path.cwd() / OUTPUT_FILENAME
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{OUTPUT_FILENAME}.", suffix=".tmp", dir=Path.cwd()
+    )
+    temporary_output = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as output_file:
+            output_file.write(final_data)
+        os.replace(temporary_output, output_path)
+    except OSError:
+        try:
+            temporary_output.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return output_path
+
+
+class ComposerWindow:
+    def __init__(self, root: tk.Tk, default_from: str):
+        self.root = root
+        self.result: Composition | None = None
+        self.attachments: list[Path] = []
+        self.closed_by_user = True
+
+        root.title("PGP/MIME Email Composer")
+        root.minsize(760, 560)
+        root.geometry("940x720")
+        root.protocol("WM_DELETE_WINDOW", self.cancel)
+
+        outer = ttk.Frame(root, padding=10)
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(1, weight=1)
+        outer.rowconfigure(5, weight=1)
+
+        self.from_var = tk.StringVar(value=default_from)
+        self.to_var = tk.StringVar()
+        self.cc_var = tk.StringVar()
+        self.bcc_var = tk.StringVar()
+        self.subject_var = tk.StringVar()
+        self.request_read_receipt_var = tk.BooleanVar(value=False)
+
+        self._add_entry(outer, 0, "From", self.from_var)
+        self.to_entry = self._add_entry(outer, 1, "To", self.to_var)
+        self._add_entry(outer, 2, "Cc", self.cc_var)
+        self._add_entry(outer, 3, "Bcc", self.bcc_var)
+        self._add_entry(outer, 4, "Subject", self.subject_var)
+
+        ttk.Label(outer, text="Body").grid(row=5, column=0, sticky="nw", padx=(0, 8), pady=5)
+        body_frame = ttk.Frame(outer)
+        body_frame.grid(row=5, column=1, sticky="nsew", pady=5)
+        body_frame.rowconfigure(0, weight=1)
+        body_frame.columnconfigure(0, weight=1)
+        self.body_text = tk.Text(body_frame, wrap="word", undo=True)
+        body_scroll = ttk.Scrollbar(body_frame, orient="vertical", command=self.body_text.yview)
+        self.body_text.configure(yscrollcommand=body_scroll.set)
+        self.body_text.grid(row=0, column=0, sticky="nsew")
+        body_scroll.grid(row=0, column=1, sticky="ns")
+
+        ttk.Checkbutton(
+            outer,
+            text="Request a Read Receipt (MDN) From the Recipient's Mail Client",
+            variable=self.request_read_receipt_var,
+        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 2))
+
+        attachment_frame = ttk.Frame(outer)
+        attachment_frame.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(8, 4))
+        attachment_frame.columnconfigure(1, weight=1)
+        ttk.Button(attachment_frame, text="Attachment…", command=self.add_attachments).grid(
+            row=0, column=0, sticky="w"
+        )
+        self.attachment_label = ttk.Label(attachment_frame, text="No attachments selected")
+        self.attachment_label.grid(row=0, column=1, sticky="w", padx=10)
+
+        button_frame = ttk.Frame(outer)
+        button_frame.grid(row=8, column=0, columnspan=2, sticky="e", pady=(8, 0))
+        ttk.Button(button_frame, text="Wrap", command=self.wrap).pack(side="right")
+
+        self.to_entry.focus_set()
+
+    @staticmethod
+    def _add_entry(
+        parent: ttk.Frame, row: int, label: str, variable: tk.StringVar
+    ) -> ttk.Entry:
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=5)
+        entry = ttk.Entry(parent, textvariable=variable)
+        entry.grid(row=row, column=1, sticky="ew", pady=5)
+        return entry
+
+    def add_attachments(self) -> None:
+        selected = filedialog.askopenfilenames(
+            parent=self.root,
+            title="Choose attachment(s)",
+            filetypes=(("All files", "*"),),
+        )
+        if selected:
+            for item in selected:
+                path = Path(item)
+                if path not in self.attachments:
+                    self.attachments.append(path)
+            names = ", ".join(path.name for path in self.attachments)
+            self.attachment_label.configure(text=names)
+
+    def wrap(self) -> None:
+        try:
+            sender = parse_from_field(self.from_var.get())
+            to = parse_mailbox_field(self.to_var.get(), "To", required=True)
+            cc = parse_mailbox_field(self.cc_var.get(), "Cc", required=False)
+            bcc = parse_mailbox_field(self.bcc_var.get(), "Bcc", required=False)
+            for path in self.attachments:
+                if not path.is_file() or not os.access(path, os.R_OK):
+                    raise InputError(f"Attachment cannot be read: {path}")
+            subject = self.subject_var.get()
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in subject):
+                raise InputError("Subject must not contain control characters or line breaks.")
+        except InputError as exc:
+            messagebox.showerror("Invalid email fields", str(exc), parent=self.root)
+            return
+
+        self.result = Composition(
+            sender=sender,
+            to=to,
+            cc=cc,
+            bcc=bcc,
+            subject=subject,
+            body=self.body_text.get("1.0", "end-1c"),
+            request_read_receipt=self.request_read_receipt_var.get(),
+            attachments=list(self.attachments),
+        )
+        self.closed_by_user = False
+        self.root.destroy()
+
+    def cancel(self) -> None:
+        self.result = None
+        self.closed_by_user = True
+        self.root.destroy()
+
+
+
+if __name__ == "__main__":
+    try:
+        mailbox_configs = load_mailbox_configs()
+        selected_mailbox = choose_mailbox_config(mailbox_configs)
+    except ConfigError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+    except KeyboardInterrupt:
+        print("\nMailbox selection cancelled.", file=sys.stderr)
+        raise SystemExit(130)
+    # Keep the GUI result available after mainloop exits.
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        print(
+            "Cannot open the Tkinter window. On an SSH session, enable X11 forwarding "
+            "(for example, ssh -X) and ensure an X server is available.\n"
+            f"Details: {exc}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    composer = ComposerWindow(root, selected_mailbox.default_from)
+    root.mainloop()
+    if composer.result is None:
+        raise SystemExit(0)
+#
+    try:
+        # Validate the sq executable before beginning key-selection prompts.
+        if not shutil.which("sq"):
+            raise SqError("Cannot find Sequoia's 'sq' executable. Install Sequoia and ensure 'sq' is on PATH.")
+
+        version_information = run_sq_capture("version").decode("utf-8", "replace").strip()
+        if version_information:
+            print("Sequoia build:")
+            print(version_information)
+
+        recipient_addresses = [item.address for item in composer.result.to + composer.result.cc + composer.result.bcc]
+        with tempfile.TemporaryDirectory(prefix="pgp-mail-key-query-") as temporary_name:
+            temporary_directory = Path(temporary_name)
+            encryption_choices: list[RecipientChoice] = []
+            public_certificates = load_public_certificates(temporary_directory, recipient_addresses)
+            process_initial_recipients(
+                recipient_addresses, encryption_choices, temporary_directory,
+                public_certificates,
+            )
+            manage_encryption_list(encryption_choices, temporary_directory)
+
+        output_path = create_eml(
+            composer.result,
+            encryption_choices,
+            selected_mailbox,
+        )
+        print(f"\nCreated: {output_path}")
+        print("The message has not been sent. Submit this file using your configured mail transport.")
+    except (SqError, OSError, KeyboardInterrupt) as exc:
+        print(f"\nError: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+

@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""Decrypt and verify a PGP/MIME message with Sequoia sq.
+
+Reads email-to-receive.eml from the current working directory and writes a
+normal, unsigned email to email-received.eml. Python 3.11+; standard library.
+"""
+
+from __future__ import annotations
+
+import email.policy
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from email.generator import BytesGenerator
+from email.parser import BytesParser
+from email.policy import default
+from io import BytesIO
+from pathlib import Path
+
+INPUT_PATH = Path.cwd() / "email-to-receive.eml"
+OUTPUT_PATH = Path.cwd() / "email-received.eml"
+FINGERPRINT_RE = re.compile(r"^(?:[0-9A-F]{40}|[0-9A-F]{64})$", re.IGNORECASE)
+KEY_ID_RE = re.compile(r"^(?:0X)?[0-9A-F]{8,32}$", re.IGNORECASE)
+
+
+class HelperError(Exception):
+    pass
+
+
+def sq_executable() -> str:
+    executable = shutil.which("sq")
+    if not executable:
+        raise HelperError("Cannot find Sequoia's 'sq' executable; install Sequoia and ensure 'sq' is on PATH.")
+    return executable
+
+
+def run_sq_capture(*arguments: str) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(
+            [sq_executable(), *arguments],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except OSError as exc:
+        raise HelperError(f"Could not execute sq: {exc}") from exc
+
+
+def extract_encrypted_payload(raw_message: bytes) -> bytes:
+    message = BytesParser(policy=default).parsebytes(raw_message)
+    if message.get_content_type().casefold() != "multipart/encrypted":
+        raise HelperError(
+            "email-to-receive.eml is not a PGP/MIME multipart/encrypted message."
+        )
+
+    protocol = message.get_param("protocol", header="Content-Type")
+    if protocol and protocol.casefold() != "application/pgp-encrypted":
+        raise HelperError(f"Unexpected multipart/encrypted protocol: {protocol!r}")
+
+    for part in message.iter_parts():
+        if part.get_content_type().casefold() == "application/octet-stream":
+            payload = part.get_payload(decode=True)
+            if payload:
+                return payload
+
+    raise HelperError(
+        "The PGP/MIME message has no non-empty application/octet-stream encrypted part."
+    )
+
+
+def split_header_body(raw_entity: bytes) -> tuple[bytes, bytes, bytes]:
+    """Return raw headers, header/body separator and body without reserialising."""
+    match = re.search(rb"\r\n\r\n|\n\n|\r\r", raw_entity)
+    if not match:
+        raise HelperError("Malformed MIME entity: no header/body separator was found.")
+    return raw_entity[: match.start()], match.group(0), raw_entity[match.end() :]
+
+
+def extract_raw_first_part(raw_multipart: bytes, boundary: str) -> bytes:
+    """Extract the first MIME part byte-for-byte, preserving detached-signature input."""
+    _headers, _separator, body = split_header_body(raw_multipart)
+    boundary_bytes = boundary.encode("ascii", "strict")
+    delimiter = b"--" + boundary_bytes
+
+    first = body.find(delimiter)
+    if first < 0 or body[:first].strip(b"\r\n \t"):
+        raise HelperError("Could not find the first boundary in multipart/signed data.")
+
+    after_first = first + len(delimiter)
+    if body[after_first : after_first + 2] == b"--":
+        raise HelperError("multipart/signed contains no signed MIME entity.")
+    if body.startswith(b"\r\n", after_first):
+        payload_start = after_first + 2
+    elif body.startswith(b"\n", after_first):
+        payload_start = after_first + 1
+    else:
+        raise HelperError("Malformed first MIME boundary in multipart/signed data.")
+
+    # The CRLF immediately before the next boundary is framing. The composer
+    # adds one additional CRLF, so removing the framing CRLF retains the exact
+    # signed entity, including its final CRLF.
+    next_boundary = body.find(b"\r\n" + delimiter, payload_start)
+    if next_boundary >= 0:
+        signed_entity = body[payload_start:next_boundary]
+    else:
+        next_boundary = body.find(b"\n" + delimiter, payload_start)
+        if next_boundary < 0:
+            raise HelperError("Could not find the second boundary in multipart/signed data.")
+        signed_entity = body[payload_start:next_boundary]
+
+    if not signed_entity:
+        raise HelperError("The signed MIME entity is empty.")
+    return signed_entity
+
+
+def extract_signed_content(decrypted_entity: bytes) -> tuple[bytes, bytes] | None:
+    message = BytesParser(policy=default).parsebytes(decrypted_entity)
+    if message.get_content_type().casefold() != "multipart/signed":
+        return None
+
+    protocol = message.get_param("protocol", header="Content-Type")
+    if protocol and protocol.casefold() != "application/pgp-signature":
+        raise HelperError(f"Unexpected multipart/signed protocol: {protocol!r}")
+
+    boundary = message.get_boundary()
+    if not boundary:
+        raise HelperError("multipart/signed message has no boundary parameter.")
+
+    parts = list(message.iter_parts())
+    if len(parts) != 2:
+        raise HelperError(
+            f"Expected exactly two multipart/signed parts; found {len(parts)}."
+        )
+    if parts[1].get_content_type().casefold() != "application/pgp-signature":
+        raise HelperError("The second multipart/signed part is not application/pgp-signature.")
+
+    signature = parts[1].get_payload(decode=True)
+    if not signature:
+        raise HelperError("The detached signature part is empty.")
+
+    signed_entity = extract_raw_first_part(decrypted_entity, boundary)
+    return signed_entity, signature
+
+
+def read_issuer_identifier(signature_path: Path) -> tuple[str, str]:
+    result = run_sq_capture("packet", "dump", str(signature_path))
+    if result.returncode != 0:
+        diagnostic = result.stderr.decode("utf-8", "replace").strip()
+        raise HelperError(f"sq packet dump could not read the detached signature: {diagnostic}")
+
+    output = (result.stdout + b"\n" + result.stderr).decode("utf-8", "replace")
+    fingerprints = {
+        match.upper()
+        for match in re.findall(
+            r"^\s*Issuer Fingerprint:\s*([0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})\s*$",
+            output,
+            re.MULTILINE,
+        )
+    }
+    if len(fingerprints) == 1:
+        return "fingerprint", next(iter(fingerprints))
+    if len(fingerprints) > 1:
+        raise HelperError("The detached signature contains multiple issuer fingerprints; this helper expects one signer.")
+
+    key_ids = {
+        match.upper().removeprefix("0X")
+        for match in re.findall(
+            r"^\s*Issuer:\s*(0x[0-9A-Fa-f]{8,32}|[0-9A-Fa-f]{8,32})\s*$",
+            output,
+            re.MULTILINE,
+        )
+    }
+    if len(key_ids) == 1:
+        return "keyid", next(iter(key_ids))
+    if len(key_ids) > 1:
+        raise HelperError("The detached signature contains multiple issuer key IDs; this helper expects one signer.")
+
+    raise HelperError(
+        "Could not read an issuer fingerprint or key ID from the detached signature. "
+        "The signer cannot be identified reliably."
+    )
+
+
+def parse_certificate_key_groups(
+    packet_dump: str,
+) -> list[list[tuple[str, str, str]]]:
+    """Return certificates as groups of (kind, fingerprint, key ID) entries."""
+    groups: list[list[tuple[str, str, str]]] = []
+    current_group: list[tuple[str, str, str]] = []
+    kind: str | None = None
+    fingerprint: str | None = None
+    key_id: str | None = None
+
+    def finish_packet() -> None:
+        nonlocal kind, fingerprint, key_id
+        if kind and fingerprint:
+            current_group.append(
+                (kind, fingerprint.upper(), (key_id or "").upper())
+            )
+        kind = None
+        fingerprint = None
+        key_id = None
+
+    def finish_group() -> None:
+        nonlocal current_group
+        if current_group:
+            groups.append(current_group)
+            current_group = []
+
+    for line in packet_dump.splitlines():
+        match = re.match(r"^\s*(Public-Key|Public-Subkey) Packet\b", line)
+        if match:
+            finish_packet()
+            packet_kind = "primary" if match.group(1) == "Public-Key" else "subkey"
+            if packet_kind == "primary":
+                finish_group()
+            kind = packet_kind
+            continue
+
+        stripped = line.strip()
+        if kind and stripped.startswith("Fingerprint:"):
+            candidate = stripped.split(":", 1)[1].strip().upper()
+            if FINGERPRINT_RE.fullmatch(candidate):
+                fingerprint = candidate
+        elif kind and stripped.startswith("KeyID:"):
+            candidate = stripped.split(":", 1)[1].strip().upper().removeprefix("0X")
+            if KEY_ID_RE.fullmatch(candidate):
+                key_id = candidate
+
+    finish_packet()
+    finish_group()
+    return groups
+
+
+def locate_signer_certificate(
+    issuer_kind: str,
+    issuer_value: str,
+    temporary_directory: Path,
+) -> tuple[Path, str, str] | None:
+    """Find the local certificate containing the signing key.
+
+    Signature issuer fingerprints normally identify a signing subkey, not the
+    certificate's primary key.  Enumerate the local certificate store, find
+    the certificate containing that subkey, then export it by its primary
+    fingerprint.  This also avoids relying on version-specific behaviour when
+    querying sq cert export directly with a subkey fingerprint.
+    """
+    all_certificates_path = temporary_directory / "all-local-certificates.pgp"
+    exported = run_sq_capture(
+        "cert", "export", "--all", f"--output={all_certificates_path}"
+    )
+    if (
+        exported.returncode != 0
+        or not all_certificates_path.is_file()
+        or all_certificates_path.stat().st_size == 0
+    ):
+        return None
+
+    dumped = run_sq_capture("packet", "dump", str(all_certificates_path))
+    if dumped.returncode != 0:
+        diagnostic = dumped.stderr.decode("utf-8", "replace").strip()
+        raise HelperError(
+            "Could not inspect the local certificate store: "
+            f"{diagnostic or 'sq packet dump failed.'}"
+        )
+
+    packet_dump = (dumped.stdout + b"\n" + dumped.stderr).decode(
+        "utf-8", "replace"
+    )
+    certificate_groups = parse_certificate_key_groups(packet_dump)
+    matching_certificates: list[tuple[str, str]] = []
+
+    for entries in certificate_groups:
+        primary_entries = [entry for entry in entries if entry[0] == "primary"]
+        if len(primary_entries) != 1:
+            continue
+
+        primary_fingerprint = primary_entries[0][1]
+        if issuer_kind == "fingerprint":
+            matches = [entry for entry in entries if entry[1] == issuer_value]
+        else:
+            matches = [
+                entry for entry in entries
+                if entry[2] and (
+                    entry[2] == issuer_value
+                    or entry[1].endswith(issuer_value)
+                )
+            ]
+
+        if len(matches) == 1:
+            matching_certificates.append((matches[0][1], primary_fingerprint))
+        elif len(matches) > 1:
+            raise HelperError(
+                "A local certificate contains multiple keys matching the "
+                f"signature issuer identifier {issuer_value}."
+            )
+
+    if not matching_certificates:
+        return None
+    if len(matching_certificates) != 1:
+        raise HelperError(
+            "Multiple local certificates contain a key matching the "
+            f"signature issuer identifier {issuer_value}."
+        )
+
+    signing_fingerprint, primary_fingerprint = matching_certificates[0]
+    certificate_path = temporary_directory / "signer-certificate.pgp"
+    exported = run_sq_capture(
+        "cert",
+        "export",
+        f"--cert={primary_fingerprint}",
+        f"--output={certificate_path}",
+    )
+    if (
+        exported.returncode != 0
+        or not certificate_path.is_file()
+        or certificate_path.stat().st_size == 0
+    ):
+        diagnostic = exported.stderr.decode("utf-8", "replace").strip()
+        raise HelperError(
+            "Found the signer's certificate in the local store, but could not "
+            "export it by its primary fingerprint "
+            f"{primary_fingerprint}: {diagnostic or 'sq cert export failed.'}"
+        )
+
+    return certificate_path, signing_fingerprint, primary_fingerprint
+
+
+def verify_detached_signature(
+    signed_entity: bytes,
+    signature: bytes,
+    temporary_directory: Path,
+) -> tuple[str, str] | None:
+    signature_path = temporary_directory / "message-signature.asc"
+    signed_entity_path = temporary_directory / "signed-entity.mime"
+    signature_path.write_bytes(signature)
+    signed_entity_path.write_bytes(signed_entity)
+
+    try:
+        issuer_kind, issuer_value = read_issuer_identifier(signature_path)
+    except HelperError as exc:
+        print(f"Signature verification: NOT COMPLETED — {exc}")
+        return None
+
+    try:
+        signer = locate_signer_certificate(
+            issuer_kind, issuer_value, temporary_directory
+        )
+    except HelperError as exc:
+        print(f"Signature verification: NOT COMPLETED — {exc}")
+        return None
+
+    if signer is None:
+        print("Signature verification: SIGNER PUBLIC KEY NOT FOUND")
+        print(
+            "No certificate in the local public certificate store contains "
+            f"the signature issuer {issuer_value}."
+        )
+        print(
+            "Note: sq key list shows the secret-key store; signature verification "
+            "needs the corresponding public certificate in the certificate store."
+        )
+        print(
+            "Import the signer's public certificate with: "
+            "sq cert import <certificate-file>"
+        )
+        print("This means the signature cannot be checked locally; it does not mean it is invalid.")
+        return None
+
+    certificate_path, signing_fingerprint, primary_fingerprint = signer
+    verified = run_sq_capture(
+        "verify",
+        f"--signature-file={signature_path}",
+        f"--signer-file={certificate_path}",
+        str(signed_entity_path),
+    )
+
+    if verified.returncode != 0:
+        diagnostic = verified.stderr.decode("utf-8", "replace").strip()
+        print("Signature verification: INVALID SIGNATURE")
+        if diagnostic:
+            print(diagnostic)
+        return None
+
+    print("Signature verification: VALID")
+    print(f"Signing key fingerprint:   {signing_fingerprint}")
+    print(f"Primary key fingerprint:   {primary_fingerprint}")
+    return signing_fingerprint, primary_fingerprint
+
+
+def make_plain_unsigned_email(mime_entity: bytes) -> bytes:
+    """Remove OpenPGP protected-header metadata and serialise a normal MIME email."""
+    message = BytesParser(policy=default).parsebytes(mime_entity)
+
+    while message.get_all("HP-Outer"):
+        del message["HP-Outer"]
+
+    content_type_parameters = message.get_params(header="Content-Type", failobj=[])
+    if content_type_parameters:
+        main_type = content_type_parameters[0][0]
+        retained_parameters = [
+            (name, value)
+            for name, value in content_type_parameters[1:]
+            if name.casefold() != "hp"
+        ]
+        while message.get("Content-Type") is not None:
+            del message["Content-Type"]
+        message.set_type(main_type)
+        for name, value in retained_parameters:
+            message.set_param(name, value, header="Content-Type", replace=False)
+
+    if message.get("MIME-Version") is None:
+        message["MIME-Version"] = "1.0"
+
+    output = BytesIO()
+    BytesGenerator(output, policy=email.policy.SMTP, mangle_from_=False).flatten(
+        message, unixfrom=False
+    )
+    return output.getvalue()
+
+
+def atomic_write(path: Path, data: bytes) -> None:
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as output_file:
+            output_file.write(data)
+        os.replace(temporary_path, path)
+    except OSError:
+        try:
+            temporary_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def main() -> int:
+    if not INPUT_PATH.is_file():
+        print(f"Error: input file does not exist: {INPUT_PATH}", file=sys.stderr)
+        return 1
+
+    try:
+        raw_message = INPUT_PATH.read_bytes()
+        encrypted_payload = extract_encrypted_payload(raw_message)
+        executable = sq_executable()
+
+        with tempfile.TemporaryDirectory(prefix="pgp-mail-receive-") as temporary_name:
+            temporary_directory = Path(temporary_name)
+            encrypted_path = temporary_directory / "encrypted-message.asc"
+            decrypted_path = temporary_directory / "decrypted-message.mime"
+            encrypted_path.write_bytes(encrypted_payload)
+
+            print("Decrypting message with Sequoia sq…")
+            try:
+                result = subprocess.run(
+                    [
+                        executable,
+                        "decrypt",
+                        f"--output={decrypted_path}",
+                        str(encrypted_path),
+                    ],
+                    check=False,
+                )
+            except OSError as exc:
+                print(f"Decryption failed: could not execute sq: {exc}", file=sys.stderr)
+                return 1
+
+            if result.returncode != 0 or not decrypted_path.is_file():
+                print("Decryption failed.", file=sys.stderr)
+                return 1
+
+            decrypted_entity = decrypted_path.read_bytes()
+            signed_content = extract_signed_content(decrypted_entity)
+
+            signature_valid = False
+            if signed_content is None:
+                print("Signature verification: NO PGP/MIME DETACHED SIGNATURE FOUND")
+                print("The decrypted content will still be written, but it is not signature-verified.")
+                final_message = make_plain_unsigned_email(decrypted_entity)
+            else:
+                signed_entity, signature = signed_content
+                signature_valid = (
+                    verify_detached_signature(
+                        signed_entity, signature, temporary_directory
+                    ) is not None
+                )
+                # Preserve readability even when the signature is missing or bad.
+                # The console report above makes the authentication result explicit.
+                final_message = make_plain_unsigned_email(signed_entity)
+
+            atomic_write(OUTPUT_PATH, final_message)
+
+        print(f"Created: {OUTPUT_PATH}")
+        print("The output is decrypted, unsigned MIME mail for opening in Thunderbird.")
+        if not signature_valid:
+            print("WARNING: the message was decrypted, but its signature was not verified.")
+            return 2
+        return 0
+
+    except (HelperError, OSError, subprocess.SubprocessError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

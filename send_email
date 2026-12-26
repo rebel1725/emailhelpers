@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""Submit email-to-send.eml using an SMTP mailbox from config.toml.
+
+Python 3.11+; standard library only. Supports plain SMTP, STARTTLS, implicit
+TLS, and optional HTTP CONNECT / SOCKS5 / SOCKS5h proxies.
+"""
+
+from __future__ import annotations
+
+import base64
+import getpass
+import re
+import smtplib
+import socket
+import ssl
+import sys
+import tomllib
+from dataclasses import dataclass
+from email.parser import BytesParser
+from email.policy import default
+from email.utils import getaddresses
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+MESSAGE_PATH = Path.cwd() / "email-to-send.eml"
+CONFIG_PATH = Path(__file__).resolve().with_name("config.toml")
+SMTP_TIMEOUT = 45
+
+
+class HelperError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class MailboxConfig:
+    name: str
+    smtp_server: str
+    smtp_port: int
+    smtp_security: int
+    smtp_username: str
+    proxy: str | None
+
+
+def validate_proxy_url(value: object, mailbox_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise HelperError(f"Mailbox {mailbox_name!r}: proxy must be a URL string.")
+
+    value = value.strip()
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError as exc:
+        raise HelperError(f"Mailbox {mailbox_name!r}: invalid proxy URL: {exc}") from exc
+
+    if parsed.scheme not in {"http", "socks5", "socks5h"}:
+        raise HelperError(
+            f"Mailbox {mailbox_name!r}: proxy scheme must be http, socks5 or socks5h."
+        )
+    if not parsed.hostname:
+        raise HelperError(f"Mailbox {mailbox_name!r}: proxy URL has no hostname.")
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        raise HelperError(
+            f"Mailbox {mailbox_name!r}: proxy URL must not contain a path, query or fragment."
+        )
+    if port is not None and not 1 <= port <= 65535:
+        raise HelperError(f"Mailbox {mailbox_name!r}: proxy port is out of range.")
+    return value
+
+
+def load_mailboxes() -> list[MailboxConfig]:
+    try:
+        with CONFIG_PATH.open("rb") as config_file:
+            values = tomllib.load(config_file)
+    except FileNotFoundError as exc:
+        raise HelperError(f"Configuration file not found: {CONFIG_PATH}") from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise HelperError(f"Invalid TOML in {CONFIG_PATH}: {exc}") from exc
+    except OSError as exc:
+        raise HelperError(f"Cannot read {CONFIG_PATH}: {exc}") from exc
+
+    entries = values.get("mailbox")
+    if not isinstance(entries, list) or not entries:
+        raise HelperError(
+            'No mailboxes configured. Add at least one [[mailbox]] section to config.toml.'
+        )
+
+    mailboxes: list[MailboxConfig] = []
+    seen_names: set[str] = set()
+
+    for index, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict):
+            raise HelperError(f"Mailbox entry {index} must be a TOML table.")
+
+        try:
+            name = entry["name"]
+            server = entry["smtp_server"]
+            port = entry["smtp_port"]
+            security = entry["smtp_security"]
+            username = entry["smtp_username"]
+        except KeyError as exc:
+            raise HelperError(
+                f"Mailbox entry {index} is missing {exc.args[0]!r}."
+            ) from exc
+
+        if not isinstance(name, str) or not name.strip():
+            raise HelperError(f"Mailbox entry {index}: name must be a non-empty string.")
+        name = name.strip()
+        if name.casefold() in seen_names:
+            raise HelperError(f"Duplicate mailbox name: {name!r}.")
+        seen_names.add(name.casefold())
+
+        if not isinstance(server, str) or not server.strip():
+            raise HelperError(f"Mailbox {name!r}: smtp_server must be a non-empty string.")
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise HelperError(f"Mailbox {name!r}: smtp_port must be an integer from 1 to 65535.")
+        if isinstance(security, bool) or not isinstance(security, int) or security not in {0, 1, 2}:
+            raise HelperError(f"Mailbox {name!r}: smtp_security must be 0, 1 or 2.")
+        if not isinstance(username, str) or not username.strip():
+            raise HelperError(f"Mailbox {name!r}: smtp_username must be a non-empty string.")
+
+        mailboxes.append(
+            MailboxConfig(
+                name=name,
+                smtp_server=server.strip(),
+                smtp_port=port,
+                smtp_security=security,
+                smtp_username=username.strip(),
+                proxy=validate_proxy_url(entry.get("proxy"), name),
+            )
+        )
+
+    return mailboxes
+
+
+def choose_mailbox(mailboxes: list[MailboxConfig]) -> MailboxConfig:
+    if len(mailboxes) == 1:
+        selected = mailboxes[0]
+    else:
+        print("Available mailboxes:")
+        for index, mailbox in enumerate(mailboxes, start=1):
+            print(f"  {index}. {mailbox.name} ({mailbox.smtp_username}@{mailbox.smtp_server})")
+
+        while True:
+            try:
+                answer = input("Choose a mailbox by number: ").strip()
+            except EOFError as exc:
+                raise HelperError("Cannot select a mailbox: standard input is unavailable.") from exc
+            if answer.isascii() and answer.isdigit():
+                number = int(answer)
+                if 1 <= number <= len(mailboxes):
+                    selected = mailboxes[number - 1]
+                    break
+            print(f"Enter a number from 1 to {len(mailboxes)}.")
+
+    print(f"Using mailbox: {selected.name}")
+    return selected
+
+
+def _recv_exact(sock: socket.socket, count: int) -> bytes:
+    chunks = bytearray()
+    while len(chunks) < count:
+        chunk = sock.recv(count - len(chunks))
+        if not chunk:
+            raise OSError("Proxy closed the connection during its handshake.")
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
+def _open_http_connect_tunnel(
+    target_host: str, target_port: int, proxy_url: str, timeout: float | None
+) -> socket.socket:
+    parsed = urlsplit(proxy_url)
+    proxy_port = parsed.port or 80
+    sock = socket.create_connection((parsed.hostname, proxy_port), timeout=timeout)
+    try:
+        authority_host = f"[{target_host}]" if ":" in target_host else target_host
+        authority = f"{authority_host}:{target_port}"
+        request = [
+            f"CONNECT {authority} HTTP/1.1\r\n",
+            f"Host: {authority}\r\n",
+            "Proxy-Connection: Keep-Alive\r\n",
+        ]
+        if parsed.username not in (None, ""):
+            username = unquote(parsed.username)
+            password = unquote(parsed.password or "")
+            token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+            request.append(f"Proxy-Authorization: Basic {token}\r\n")
+        request.append("\r\n")
+        sock.sendall("".join(request).encode("ascii"))
+
+        response = bytearray()
+        while not response.endswith(b"\r\n\r\n"):
+            piece = sock.recv(1)
+            if not piece:
+                raise OSError("HTTP proxy closed the connection before completing CONNECT.")
+            response.extend(piece)
+            if len(response) > 65536:
+                raise OSError("HTTP proxy response headers are unreasonably large.")
+
+        status_line = bytes(response).split(b"\r\n", 1)[0].decode("latin-1", "replace")
+        match = re.match(r"^HTTP/\d(?:\.\d)?\s+(\d{3})\b", status_line)
+        if not match or int(match.group(1)) != 200:
+            raise OSError(f"HTTP proxy refused CONNECT: {status_line}")
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def _open_socks_tunnel(
+    target_host: str,
+    target_port: int,
+    proxy_url: str,
+    timeout: float | None,
+) -> socket.socket:
+    parsed = urlsplit(proxy_url)
+    proxy_port = parsed.port or 1080
+    username = unquote(parsed.username or "")
+    password = unquote(parsed.password or "")
+    has_username = bool(username)
+    if parsed.password is not None and not has_username:
+        raise OSError("SOCKS5 proxy password was supplied without a username.")
+
+    sock = socket.create_connection((parsed.hostname, proxy_port), timeout=timeout)
+
+    try:
+        # An absent username and an explicitly empty user-info section
+        # (for example, socks5h://@127.0.0.1:9050) both mean no proxy
+        # authentication. A non-empty username enables RFC 1929 auth.
+        methods = [0x00]
+        if has_username:
+            methods.append(0x02)
+        sock.sendall(bytes((0x05, len(methods), *methods)))
+        version, method = _recv_exact(sock, 2)
+        if version != 0x05 or method == 0xFF:
+            raise OSError("SOCKS5 proxy rejected the available authentication methods.")
+
+        if method == 0x02:
+            user_bytes = username.encode("utf-8")
+            pass_bytes = password.encode("utf-8")
+            if not user_bytes or len(user_bytes) > 255 or len(pass_bytes) > 255:
+                raise OSError("SOCKS5 username/password must each contain 1 to 255 UTF-8 bytes.")
+            sock.sendall(bytes((0x01, len(user_bytes))) + user_bytes + bytes((len(pass_bytes),)) + pass_bytes)
+            auth_version, auth_status = _recv_exact(sock, 2)
+            if auth_version != 0x01 or auth_status != 0x00:
+                raise OSError("SOCKS5 proxy authentication failed.")
+        elif method != 0x00:
+            raise OSError(f"SOCKS5 proxy selected unsupported authentication method {method}.")
+
+        if parsed.scheme == "socks5h":
+            host_bytes = target_host.encode("idna")
+            if len(host_bytes) > 255:
+                raise OSError("SMTP server hostname is too long for SOCKS5.")
+            address = bytes((0x03, len(host_bytes))) + host_bytes
+        else:
+            addresses = socket.getaddrinfo(target_host, target_port, type=socket.SOCK_STREAM)
+            if not addresses:
+                raise OSError(f"Could not resolve SMTP server {target_host!r}.")
+            family, _socktype, _proto, _canonname, sockaddr = addresses[0]
+            ip = socket.inet_pton(family, sockaddr[0])
+            address = bytes((0x01 if family == socket.AF_INET else 0x04,)) + ip
+
+        sock.sendall(b"\x05\x01\x00" + address + target_port.to_bytes(2, "big"))
+        version, reply, _reserved, address_type = _recv_exact(sock, 4)
+        if version != 0x05 or reply != 0x00:
+            raise OSError(f"SOCKS5 CONNECT failed with reply code {reply}.")
+        if address_type == 0x01:
+            _recv_exact(sock, 4)
+        elif address_type == 0x03:
+            length = _recv_exact(sock, 1)[0]
+            _recv_exact(sock, length)
+        elif address_type == 0x04:
+            _recv_exact(sock, 16)
+        else:
+            raise OSError("SOCKS5 proxy returned an unknown address type.")
+        _recv_exact(sock, 2)  # Bound port.
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def open_proxy_tunnel(
+    target_host: str, target_port: int, proxy_url: str, timeout: float | None
+) -> socket.socket:
+    scheme = urlsplit(proxy_url).scheme
+    if scheme == "http":
+        return _open_http_connect_tunnel(target_host, target_port, proxy_url, timeout)
+    return _open_socks_tunnel(target_host, target_port, proxy_url, timeout)
+
+
+class ProxiedSMTP(smtplib.SMTP):
+    def __init__(self, *args, proxy_url: str | None = None, **kwargs):
+        self.proxy_url = proxy_url
+        super().__init__(*args, **kwargs)
+
+    def _get_socket(self, host, port, timeout):
+        if self.proxy_url:
+            return open_proxy_tunnel(host, port, self.proxy_url, timeout)
+        return super()._get_socket(host, port, timeout)
+
+
+class ProxiedSMTP_SSL(smtplib.SMTP_SSL):
+    def __init__(self, *args, proxy_url: str | None = None, **kwargs):
+        self.proxy_url = proxy_url
+        super().__init__(*args, **kwargs)
+
+    def _get_socket(self, host, port, timeout):
+        if self.proxy_url:
+            raw_socket = open_proxy_tunnel(host, port, self.proxy_url, timeout)
+        else:
+            raw_socket = socket.create_connection((host, port), timeout)
+        return self.context.wrap_socket(raw_socket, server_hostname=self._host)
+
+
+def extract_envelope(raw_message: bytes) -> tuple[str, list[str], bytes]:
+    message = BytesParser(policy=default).parsebytes(raw_message)
+
+    from_values = getaddresses([str(value) for value in message.get_all("From", [])])
+    senders = [address.strip() for _display, address in from_values if address.strip()]
+    if len(senders) != 1:
+        raise HelperError("email-to-send.eml must contain exactly one valid From address.")
+    envelope_from = senders[0]
+
+    recipients: list[str] = []
+    for header_name in ("To", "Cc", "Bcc"):
+        values = message.get_all(header_name, [])
+        if values:
+            parsed = getaddresses([str(value) for value in values])
+            for _display, address in parsed:
+                address = address.strip()
+                if address:
+                    recipients.append(address)
+
+    unique_recipients: list[str] = []
+    seen: set[str] = set()
+    for address in recipients:
+        if "@" not in address or any(ch.isspace() for ch in address):
+            raise HelperError(f"Invalid recipient address in message headers: {address!r}")
+        if address.casefold() not in seen:
+            seen.add(address.casefold())
+            unique_recipients.append(address)
+
+    if not unique_recipients:
+        raise HelperError("email-to-send.eml contains no To, Cc or Bcc recipients.")
+    if "@" not in envelope_from or any(ch.isspace() for ch in envelope_from):
+        raise HelperError(f"Invalid From address in message headers: {envelope_from!r}")
+
+    return envelope_from, unique_recipients, remove_bcc_header(raw_message)
+
+
+def remove_bcc_header(raw_message: bytes) -> bytes:
+    """Remove Bcc (including folded continuation lines) without touching MIME bytes."""
+    lines = raw_message.splitlines(keepends=True)
+    kept: list[bytes] = []
+    skipping_bcc = False
+    separator_found = False
+
+    for index, line in enumerate(lines):
+        if line in (b"\r\n", b"\n", b"\r"):
+            kept.append(line)
+            kept.extend(lines[index + 1 :])
+            separator_found = True
+            break
+
+        if line.startswith((b" ", b"\t")):
+            if not skipping_bcc:
+                kept.append(line)
+            continue
+
+        skipping_bcc = bool(re.match(rb"(?i)^Bcc\s*:", line))
+        if not skipping_bcc:
+            kept.append(line)
+
+    if not separator_found:
+        raise HelperError("email-to-send.eml has no blank line separating headers from its body.")
+    return b"".join(kept)
+
+
+def ask_yes_no(prompt: str) -> bool:
+    while True:
+        try:
+            answer = input(prompt).strip().casefold()
+        except EOFError as exc:
+            raise HelperError("Cannot read the requested answer from standard input.") from exc
+        if answer in {"y", "yes"}:
+            return True
+        if answer in {"n", "no", ""}:
+            return False
+        print("Please answer yes or no.")
+
+
+def submit_message(mailbox: MailboxConfig, password: str, envelope_from: str,
+                   recipients: list[str], message_data: bytes, request_dsn: bool) -> None:
+    context = ssl.create_default_context()
+    smtp: smtplib.SMTP | None = None
+
+    try:
+        if mailbox.smtp_security == 2:
+            smtp = ProxiedSMTP_SSL(
+                mailbox.smtp_server,
+                mailbox.smtp_port,
+                timeout=SMTP_TIMEOUT,
+                context=context,
+                proxy_url=mailbox.proxy,
+            )
+        else:
+            smtp = ProxiedSMTP(
+                mailbox.smtp_server,
+                mailbox.smtp_port,
+                timeout=SMTP_TIMEOUT,
+                proxy_url=mailbox.proxy,
+            )
+
+        smtp.ehlo()
+
+        if mailbox.smtp_security == 1:
+            if not smtp.has_extn("starttls"):
+                raise HelperError("The SMTP server does not advertise STARTTLS; refusing to send.")
+            smtp.starttls(context=context)
+            smtp.ehlo()
+        elif mailbox.smtp_security == 0:
+            print(
+                "WARNING: smtp_security = 0. SMTP authentication and message content "
+                "will not be protected by TLS."
+            )
+
+        smtp.login(mailbox.smtp_username, password)
+
+        mail_options: tuple[str, ...] = ()
+        recipient_options: tuple[str, ...] = ()
+        if request_dsn:
+            if smtp.has_extn("dsn"):
+                # Request success, failure and delayed-delivery notifications.
+                # RET=HDRS avoids asking the server to return the full message.
+                mail_options = ("RET=HDRS",)
+                recipient_options = ("NOTIFY=SUCCESS,FAILURE,DELAY",)
+            else:
+                print("WARNING: This SMTP server does not advertise the DSN extension; no DSN was requested.")
+
+        refused = smtp.sendmail(
+            envelope_from,
+            recipients,
+            message_data,
+            mail_options=mail_options,
+            rcpt_options=recipient_options,
+        )
+        if refused:
+            print("The server accepted the message for some recipients but refused others:")
+            for address, (code, response) in refused.items():
+                print(f"  {address}: SMTP {code}: {response.decode('utf-8', 'replace')}")
+            accepted_count = len(recipients) - len(refused)
+            print(f"Accepted for submission: {accepted_count}; refused: {len(refused)}.")
+        else:
+            print(f"SMTP server accepted the message for all {len(recipients)} recipient(s).")
+            if request_dsn and smtp.has_extn("dsn"):
+                print("DSN requested: SUCCESS, FAILURE and DELAY (subject to server policy).")
+    finally:
+        if smtp is not None:
+            try:
+                smtp.quit()
+            except (OSError, smtplib.SMTPException):
+                smtp.close()
+
+
+def main() -> int:
+    if not MESSAGE_PATH.is_file():
+        print(f"Error: message file does not exist: {MESSAGE_PATH}", file=sys.stderr)
+        return 1
+    try:
+        raw_message = MESSAGE_PATH.read_bytes()
+        envelope_from, recipients, message_data = extract_envelope(raw_message)
+        mailboxes = load_mailboxes()
+        mailbox = choose_mailbox(mailboxes)
+        password = getpass.getpass(f"SMTP password for {mailbox.smtp_username}: ")
+        request_dsn = ask_yes_no("Request DSN (success, failure and delay)? [y/N]: ")
+        submit_message(mailbox, password, envelope_from, recipients, message_data, request_dsn)
+        return 0
+    except (HelperError, OSError, smtplib.SMTPException, ssl.SSLError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
