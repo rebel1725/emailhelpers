@@ -28,7 +28,6 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.generator import BytesGenerator
-from email.header import Header
 from email.message import EmailMessage, MIMEPart
 from email.utils import formataddr, formatdate, make_msgid
 from pathlib import Path
@@ -745,7 +744,7 @@ def make_inner_mime(
         ("From", composition.sender.header_value()),
         ("To", ", ".join(item.header_value() for item in composition.to)),
         ("Cc", ", ".join(item.header_value() for item in composition.cc)),
-        ("Subject", Header(composition.subject, "utf-8").encode()),
+        ("Subject", composition.subject),
         ("Date", metadata.date_header),
         ("Message-ID", metadata.message_id),
     ]
